@@ -42,7 +42,8 @@ This page is the repository-level technical wiki. It documents the implementatio
 | Events | Sequenced per-instance event store plus optional event bus and SSE relay |
 | Approvals | Durable approval contracts and in-memory coordinator/store, with decision and expiry handling |
 | Middleware | Workflow-level and host-executor-level pipelines |
-| API host | `src/Abacus.Run.Api` |
+| Library | `src/Abacus.Run` — headless framework: runtime, dispatch, executors, middleware, in-memory stores, HTTP API |
+| Service host | `src/Abacus.Run.Service` — control-plane UI, SQL Server stores, Redis event bus, startup wiring |
 | Container | Multi-stage .NET 9 image listening on port 8080 |
 | Image publishing | GitHub Actions publishes `ghcr.io/codeshayk/abacus-run` |
 
@@ -136,21 +137,47 @@ The default in-memory stores are suitable for development and tests. They do not
 
 | Project | Responsibility |
 | --- | --- |
-| `src/Abacus.Run.Abstractions` | Public workflow, executor, instance, approval, failure, and middleware contracts |
-| `src/Abacus.Run.Core` | Registry, runner, event sequencing, approval coordination, policies, redaction, and host options |
-| `src/Abacus.Run.Executors` | API calls, LLM calls, templates, and supporting executor implementations |
-| `src/Abacus.Run.Middleware` | Built-in workflow and executor middleware, including telemetry, request/response logging, and drift monitoring |
-| `src/Abacus.Run.Persistence` | In-memory stores and checkpoint overflow handling |
-| `src/Abacus.Run.Dispatch` | Dispatcher, lease claiming, expiry, and drain services |
-| `src/Abacus.Run.EventBus` | Event bus implementation and fan-out integration |
-| `src/Abacus.Run.ControlPlane` | Operator-facing control-plane endpoints and UI assets |
-| `src/Abacus.Run.Api` | ASP.NET Core entry point, API endpoints, instance control, and SSE |
-| `tests/Abacus.Run.UnitTests` | Focused runtime and store tests |
-| `tests/Abacus.Run.IntegrationTests` | Real host and HTTP endpoint tests |
+| `src/Abacus.Run` | Headless framework: workflow contracts, runtime, dispatch, executors, middleware, in-memory store defaults, and the HTTP API endpoints |
+| `src/Abacus.Run.Service` | Deployable host: control-plane UI, SQL Server persistence, Redis event bus, and service registration |
+| `tests/Abacus.Run.UnitTests` | Focused runtime and store tests; references the library only |
+| `tests/Abacus.Run.IntegrationTests` | Real host, HTTP endpoint, control-plane, and architecture-boundary tests |
 | `tests/Abacus.Run.ChaosTests` | Failure and lifecycle resilience tests |
 | `tests/Abacus.Run.LoadTests` | Load-oriented test project |
 
-Workflow authors should normally depend on `Abacus.Run.Abstractions`, then register their definitions in the application host.
+Folders inside each project:
+
+```
+src/Abacus.Run/               src/Abacus.Run.Service/
+  Abstractions/                 ControlPlane/      Razor Pages backing services
+  Api/                          Infrastructure/    SQL Server stores, Redis bus
+  Core/                         Pages/             control-plane Razor Pages
+  Dispatch/                     wwwroot/           control-plane CSS and JS
+  EventBus/                     Program.cs
+  Executors/                    AbacusServiceCollectionExtensions.cs
+  Middlewares/
+  Persistence/
+```
+
+### Where the line falls
+
+The library is headless. It serves the API and nothing else, so it takes no dependency on Razor,
+MVC, Entity Framework, or Redis, and a consumer that references it gets a working host without
+inheriting a UI or a storage choice. The service supplies what is specific to one deployment: the
+operator UI, the concrete stores and bus, and the startup code that selects them.
+
+`AddAbacus` reads as two steps for this reason — register the framework with its in-memory defaults,
+then displace those defaults when a connection string is configured. With neither
+`Abacus:SqlServer:ConnectionString` nor `Abacus:Redis:ConnectionString` set, the host runs entirely
+in memory, which is what keeps local development and the integration suite free of external
+dependencies.
+
+`ArchitectureBoundaryTests` in the integration suite enforces the split: the library must not
+reference the host, EF Core, Redis, or Razor Pages; every framework contract the host implements must
+be a named `SqlServer*` or `Redis*` adapter; and the host must define no workflow definitions,
+executors, or middleware of its own.
+
+Workflow authors should normally depend on `Abacus.Run` and its `Abacus.Run.Abstractions` namespace,
+then register their definitions in the application host.
 
 ## Getting started
 
@@ -178,7 +205,7 @@ dotnet test --configuration Release --no-build --collect:"XPlat Code Coverage"
 ### Run the API host
 
 ```bash
-dotnet run --project src/Abacus.Run.Api/Abacus.Run.Api.csproj
+dotnet run --project src/Abacus.Run.Service/Abacus.Run.Service.csproj
 ```
 
 The host exposes:
@@ -275,23 +302,21 @@ The API host uses a fluent registration builder:
 
 ```csharp
 builder.Services
-    .AddWorkflowHost(builder.Configuration)
+  .AddAbacus(builder.Configuration)
     .AddWorkflow<GreetingWorkflow>()
-    .AddWorkflowMiddleware<CustomWorkflowMiddleware>()
-    .AddExecutorMiddleware<CustomExecutorMiddleware>()
-    .AddBuiltInMiddleware()
-    .AddBackgroundServices();
+  .AddWorkflowMiddleware<CustomWorkflowMiddleware>()
+  .AddExecutorMiddleware<CustomExecutorMiddleware>();
 ```
 
 A prebuilt definition instance can also be registered:
 
 ```csharp
 builder.Services
-    .AddWorkflowHost(builder.Configuration)
+  .AddAbacus(builder.Configuration)
     .AddWorkflow(new GreetingWorkflow());
 ```
 
-`AddBuiltInMiddleware()` registers telemetry, request/response logging, and LLM drift monitoring. `AddBackgroundServices()` starts the dispatcher and approval expiry services.
+`AddAbacus(...)` registers the workflow host, built-in middleware, background services, control-plane UI, and the default in-memory stores. Set `Abacus:SqlServer:ConnectionString` to replace the in-memory stores with EF Core SQL Server implementations, and set `Abacus:Redis:ConnectionString` to enable Redis Streams and cross-replica control messages.
 
 ### Middleware ordering
 
@@ -493,7 +518,7 @@ Use event history for polling, audit views, and recovery. Use SSE for live progr
 
 ## HTTP API
 
-The API is implemented in `src/Abacus.Run.Api/Endpoints.cs`. Error responses use ASP.NET Core problem details and validation problem details where applicable.
+The API is implemented in `src/Abacus.Run/Api/Endpoints.cs`. Error responses use ASP.NET Core problem details and validation problem details where applicable.
 
 ### Health
 
@@ -698,9 +723,9 @@ The options distinguish instance, checkpoint, event, and audit retention. With i
 
 The root `Dockerfile` is a multi-stage build:
 
-1. Restore and publish `src/Abacus.Run.Api/Abacus.Run.Api.csproj` with the .NET 9 SDK image.
+1. Restore and publish `src/Abacus.Run.Service/Abacus.Run.Service.csproj` with the .NET 9 SDK image.
 2. Copy the publish output into the .NET 9 ASP.NET runtime image.
-3. Listen on port 8080 and run `Abacus.Run.Api.dll`.
+3. Listen on port 8080 and run `Abacus.Run.Service.dll`.
 
 Build and run locally:
 
@@ -869,4 +894,3 @@ Check the URL scheme, whether the target resolves to an internal address, and wh
 - [`container.yml`](../.github/workflows/container.yml) - GHCR publishing workflow
 - [`ci.yml`](../.github/workflows/ci.yml) - Build and test workflow
 - [`release.yml`](../.github/workflows/release.yml) - Release tagging workflow
-
